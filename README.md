@@ -6,7 +6,7 @@
 
 A **zero-AI**, **zero-dependency** accounts receivable and invoice follow-up platform built for freelancers, consultants, and small agencies — powered by your own Claude account over remote MCP.
 
-[**Open Live App →**](https://paynudge-yk7k.onrender.com) &nbsp;·&nbsp; [**Connect Claude (MCP)**](#reviewer-quickstart-30-seconds) &nbsp;·&nbsp; [**Architecture**](#architecture-the-zero-ai-boundary) &nbsp;·&nbsp; [**5-Min Demo Script**](#5-minute-demo-script)
+[**Open Live App →**](https://paynudge-yk7k.onrender.com) &nbsp;·&nbsp; [**Connect Claude (MCP)**](#reviewer-quickstart-30-seconds) &nbsp;·&nbsp; [**Architecture**](#architecture-the-zero-ai-boundary) &nbsp;·&nbsp; [**Limitations**](#what-we-deliberately-left-out-honest-limitations)
 
 `Live: https://paynudge-yk7k.onrender.com` &nbsp; `Runtime: Node.js >= 18` &nbsp; `Dependencies: 0` &nbsp; `AI Inside: None`
 
@@ -184,28 +184,6 @@ npm test    # unit + integration + MCP + security + restart persistence suite
 | `MAX_SPACES` | Optional | Max workspaces allowed (default `1000`) |
 
 Health check endpoint: **`/healthz`** (runs a real Redis `PING` and returns storage mode + counts without exposing secrets).
-
----
-
-## 5-minute demo script
-
-Exact timing breakdown (**5:00 total**):
-
-| Time | Segment | Key beats |
-| --- | --- | --- |
-| **0:00 – 0:45** (45s) | **Who I am** | Amay, final-year CSIT student and AI/ML research intern at IIT Ropar. Focus on practical, reliable software and putting AI only where it belongs. |
-| **0:45 – 1:15** (30s) | **Best work** | Kaggle Datasets Expert (rank 328 of 12,280 — show profile briefly). Emphasize shipping clean, usable artifacts with real structure. |
-| **1:15 – 2:15** (1m) | **Why it wins** | Freelancers and small agencies hate chasing late invoices. Chatbots forget after the session. PayNudge stays live with **zero AI inside** — zero model bills, zero leaked API keys, zero hallucinated verification. Claude owns drafting over MCP; PayNudge owns persistence, timezone-safe 5-stage reminders, opens, promises, and honest manual confirmation. |
-| **2:15 – 4:15** (2m) | **Live demo** | Show Overview (KPIs, aging bar, collection ring, priority queue, observed MCP status). Copy MCP URL → ask Claude to create an invoice due in 10 days → refresh dashboard. Open client portal: prove future-due invoice shows **Upcoming** (never overdue copy), copy UPI ID, submit *"I have paid"* with UTR → show **"Waiting for confirmation"** with pay buttons hidden. Back on dashboard: inspect 5-stage timeline, confirm payment manually, toggle dark mode & mobile view. |
-| **4:15 – 5:00** (45s) | **Money** *(assumptions)* | Share the unit economics below, explicitly framing every cost, price, and growth figure as an assumption to validate. |
-
-> **Assumptions to check before presenting (none verified):**
-> - *Cost assumption:* Shared hosting on Render + Upstash Redis ≈ **\$7/month** across all users *(verify current pricing tiers)*.
-> - *AI cost assumption:* **\$0** inside PayNudge because Claude runs in the user's own account.
-> - *Pricing assumption:* **₹299/month** per freelancer *(billing not built; willingness to pay unvalidated)*.
-> - *Acquisition assumption:* First **100 users** via Indian freelancer communities and direct outreach *(estimate)*.
-> - *Year 1 target assumption:* **500 paying users** (~₹1.5L MRR at ₹299/mo — *unvalidated target*).
-> - *Year 3 roadmap assumption:* Opt-in WhatsApp/email sending, Razorpay/Cashfree auto-reconciliation, and Postgres persistence.
 
 ---
 
