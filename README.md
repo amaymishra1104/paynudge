@@ -38,7 +38,37 @@ No model bills. No API keys. No hallucinated *"payment verified!"* badges.
 | **Source Repo** | https://github.com/amaymishra1104/paynudge |
 | **MCP Endpoint format** | `https://paynudge-yk7k.onrender.com/mcp/<workspace-key>` |
 
-> **Deployment note:** `main` contains v2 (modular backend, 5-stage reminder engine, security hardening, and redesigned fintech UI). On Render, make sure `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and `BASE_URL` are set in the **Environment** tab so v2 boots with persistent Redis storage (v2 intentionally refuses to start on ephemeral disk in production).
+> **Status:** v2 is **live on Render backed by Upstash Redis** — verified via [`/healthz`](https://paynudge-yk7k.onrender.com/healthz) (`"ok": true, "storage": "redis"`), full MCP round-trip, future-due reminder guard, claim + UTR workflow, and security headers.
+
+---
+
+## Product tour
+
+![PayNudge Landing Page](docs/screenshots/landing.png)
+
+### Dashboard — Light & Dark mode
+![PayNudge Dashboard (Light Mode)](docs/screenshots/dashboard-light.png)
+![PayNudge Dashboard (Dark Mode)](docs/screenshots/dashboard-dark.png)
+
+### Invoice management & Connect Claude (MCP)
+![Invoices Table with Search, Filter Pills, and Sorting](docs/screenshots/invoices.png)
+![Connect Claude Remote MCP View](docs/screenshots/connect-claude.png)
+
+### Invoice detail & 5-stage reminder schedule
+![Invoice Detail with 5-Stage Reminder Timeline](docs/screenshots/invoice-detail.png)
+
+### Client-facing UPI payment portal
+<table>
+  <tr>
+    <td width="50%" align="center"><b>Open / Future Due (no overdue wording)</b><br><img src="docs/screenshots/client-portal.png" alt="Client payment portal for upcoming invoice"></td>
+    <td width="50%" align="center"><b>Mobile Portal (responsive)</b><br><img src="docs/screenshots/mobile-portal.png" alt="Mobile client payment portal"></td>
+  </tr>
+</table>
+
+<p align="center">
+  <b>After “I have paid” — honest unverified state, pay buttons hidden</b><br>
+  <img src="docs/screenshots/client-claimed.png" alt="Client portal waiting for confirmation" width="680">
+</p>
 
 ---
 
