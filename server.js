@@ -1,190 +1,646 @@
-// PayNudge: invoices written by Claude (over MCP), hosted and tracked here. No AI, no dependencies.
-const http = require('http'), fs = require('fs'), crypto = require('crypto');
-const { PORT = 3000, DATA_FILE = 'data.json', UPSTASH_REDIS_REST_URL: RU, UPSTASH_REDIS_REST_TOKEN: RT } = process.env;
-let db = { spaces: {}, invoices: {} }, queue = Promise.resolve();
+// PayNudge HTTP Server — zero npm dependencies, zero AI inside.
+// "Claude creates the invoice. PayNudge makes sure you get paid."
+const http = require('http');
+const { createStore } = require('./lib/store');
+const {
+  DEFAULT_TZ,
+  validTimezone,
+  getSpaceMeta,
+  ensureSpaceObj,
+  todayInTz,
+  addDays,
+  nowIso,
+  realDate,
+  nextInvoiceNumber,
+  recordEvent,
+  applyFields,
+  fingerprintInvoice,
+  buildSampleInvoices
+} = require('./lib/domain');
+const {
+  safeId,
+  nonce,
+  timingSafeMatch,
+  log,
+  getClientIp,
+  createRateLimiter,
+  PayloadTooLargeError,
+  readBody,
+  parseCorsOrigins,
+  getCorsHeaders,
+  isSameOriginPost,
+  securityHeaders
+} = require('./lib/security');
+const { handleRpc } = require('./lib/mcp');
+const {
+  landingPage,
+  dashboardPage,
+  invoiceDetailPage,
+  clientInvoicePage,
+  errorPage
+} = require('./lib/ui');
 
-const redis = async cmd => {
-  const r = await fetch(RU, { method: 'POST', headers: { authorization: `Bearer ${RT}` }, body: JSON.stringify(cmd) });
-  if (!r.ok) throw new Error('Storage error ' + r.status);
-  return (await r.json()).result;
-};
-const load = async () => {
-  const raw = RU ? await redis(['GET', 'paynudge']) : fs.existsSync(DATA_FILE) && fs.readFileSync(DATA_FILE, 'utf8');
-  if (raw) db = JSON.parse(raw);
-};
-const save = () => (queue = queue.catch(() => {}).then(() =>
-  RU ? redis(['SET', 'paynudge', JSON.stringify(db)]) : fs.promises.writeFile(DATA_FILE, JSON.stringify(db))));
+const PORT = Number(process.env.PORT || 3000);
+const TRUST_PROXY = process.env.TRUST_PROXY === 'true' || process.env.RENDER === 'true';
+const CORS_ORIGINS = parseCorsOrigins(process.env.CORS_ORIGINS || '');
+const MAX_SPACES = Number(process.env.MAX_SPACES || 1000);
+const MAX_INVOICES_PER_SPACE = 250;
+const RATE_LIMIT_DISABLED = process.env.DISABLE_RATE_LIMIT === 'true';
+const BOT_UA_RE = /bot|crawler|spider|preview|whatsapp|slackbot|facebookexternalhit|twitterbot|linkedinbot|discordbot|telegrambot/i;
 
-const id = n => crypto.randomBytes(n).toString('base64url');
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
-const inr = n => '₹' + Number(n).toLocaleString('en-IN');
-const today = () => new Date(Date.now() + 19800000).toISOString().slice(0, 10); // IST
-const realDate = v => /^\d{4}-\d\d-\d\d$/.test(v) && !isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v;
-const note = (i, text) => { i.log = [...(i.log || []), `${today()}: ${text}`].slice(-20); };
-const late = i => Math.round((Date.parse(today()) - Date.parse(i.due_date)) / 864e5);
-const stage = i => (late(i) > 14 ? 'final' : late(i) > 3 ? 'firm' : 'friendly');
-const status = i => i.paid ? 'Paid' : i.claimed ? 'Client says paid' : i.promise >= today() ? `Promised ${i.promise}` : i.promise ? `Missed promise of ${i.promise}` : late(i) > 0 ? `${late(i)} days overdue` : `Due ${i.due_date}`;
+const store = createStore(process.env);
+const limiter = createRateLimiter();
 
-const FIELDS = ['client', 'work', 'amount', 'due_date', 'upi_id', 'phone', 'friendly', 'firm', 'final'];
-function apply(inv, a) {
-  const next = { ...inv };
-  for (const f of FIELDS) {
-    if (f === 'phone') {
-      if (a.phone === undefined) continue;
-      const raw = String(a.phone).trim();
-      if (!raw) { next.phone = ''; continue; }
-      const n = raw.replace(/\D/g, '');
-      if (!n) throw new Error('phone must contain digits');
-      next.phone = n.length === 10 ? '91' + n : n;
-      continue;
-    }
-    if (a[f] !== undefined && a[f] !== '') next[f] = f === 'amount' ? Number(a[f]) : String(a[f]).slice(0, 1000);
+function getBaseUrl(req) {
+  if (process.env.BASE_URL && process.env.BASE_URL.trim()) {
+    return process.env.BASE_URL.trim().replace(/\/+$/, '');
   }
-  const missing = FIELDS.filter(f => f !== 'phone' && !next[f]);
-  if (missing.length) throw new Error('Missing: ' + missing.join(', '));
-  if (!Number.isFinite(next.amount) || !(next.amount > 0)) throw new Error('amount must be a positive finite number');
-  if (!/^[\w.-]+@[\w.-]+$/.test(next.upi_id)) throw new Error('upi_id must look like name@bank');
-  if (!realDate(next.due_date)) throw new Error('due_date must be a real date, YYYY-MM-DD');
-  return Object.assign(inv, next);
-}
-const mine = key => Object.values(db.invoices).filter(i => i.space === key);
-const own = (key, iid) => { const i = db.invoices[iid]; if (!i || i.space !== key) throw new Error('Invoice not found'); return i; };
-const view = (i, base) => ({ id: i.id, ...Object.fromEntries(FIELDS.map(f => [f, i[f]])), status: status(i), views: i.views, activity: i.log || [], client_link: `${base}/i/${i.id}` });
-
-const str = description => ({ type: 'string', description });
-const props = {
-  client: str('Client name'), work: str('What was delivered, as line items or a short summary'),
-  amount: { type: 'number', description: 'Total in INR' }, due_date: str('YYYY-MM-DD'),
-  upi_id: str('UPI ID that receives the money. Ask the user; never invent it'), phone: str('Client WhatsApp number with country code'),
-  friendly: str('Reminder shown up to 3 days overdue'), firm: str('Reminder shown 4 to 14 days overdue'), final: str('Reminder shown after 14 days overdue')
-};
-const tool = (name, description, properties, required = []) => ({ name, description, inputSchema: { type: 'object', properties, required } });
-const TOOLS = [
-  tool('create_invoice', 'Create a live invoice page. Write all three reminders yourself; they appear automatically as the invoice ages.', props, FIELDS.filter(f => f !== 'phone')),
-  tool('list_invoices', 'List invoices with status, views, promises and links. Use it to decide whom to chase.', {}),
-  tool('update_invoice', 'Change fields of an invoice, or set paid to true once money has arrived.', { id: str('Invoice id'), paid: { type: 'boolean' }, ...props }, ['id'])
-];
-
-async function callTool(key, name, a, base) {
-  if (name === 'list_invoices') return mine(key).map(i => view(i, base));
-  let inv;
-  if (name === 'create_invoice') {
-    if (mine(key).length >= 200) throw new Error('Invoice limit reached');
-    inv = apply({ id: id(9), space: key, views: 0 }, a);
-    db.invoices[inv.id] = inv;
-    note(inv, 'Invoice created');
-  } else if (name === 'update_invoice') {
-    inv = apply(own(key, a.id), a);
-    if (typeof a.paid === 'boolean') { inv.paid = a.paid; inv.claimed = false; note(inv, a.paid ? 'Marked paid' : 'Marked unpaid'); }
-  } else throw new Error('Unknown tool');
-  await save();
-  return view(inv, base);
+  const proto = TRUST_PROXY && req.headers['x-forwarded-proto']
+    ? String(req.headers['x-forwarded-proto']).split(',')[0].trim()
+    : 'http';
+  const host = req.headers.host || `localhost:${PORT}`;
+  return `${proto}://${host}`.replace(/\/+$/, '');
 }
 
-async function rpc(key, m, base) {
-  if (m.method === 'initialize') return { protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18'].includes(m.params?.protocolVersion) ? m.params.protocolVersion : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'PayNudge', version: '1.0.0' }, instructions: `Today is ${today()} (IST). Dashboard: ${base}/d/${key}` };
-  if (m.method === 'ping') return {};
-  if (m.method === 'tools/list') return { tools: TOOLS };
-  if (m.method === 'tools/call') {
-    const p = m.params;
-    if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.name !== 'string' || !p.name ||
-      (p.arguments !== undefined && (!p.arguments || typeof p.arguments !== 'object' || Array.isArray(p.arguments)))) {
-      return { __error: { code: -32602, message: 'Invalid params: expected { name, arguments }' } };
-    }
-    try { return { content: [{ type: 'text', text: JSON.stringify(await callTool(key, p.name, p.arguments || {}, base)) }] }; }
-    catch (e) { return { isError: true, content: [{ type: 'text', text: e.message }] }; }
+function isHttpsRequest(req, base) {
+  if (base.startsWith('https://')) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  return typeof proto === 'string' && proto.split(',')[0].trim() === 'https';
+}
+
+function checkRate(ip, bucket, limit, windowMs) {
+  if (RATE_LIMIT_DISABLED) return { allowed: true, retryAfter: 1 };
+  return limiter.check(`${bucket}:${ip}`, limit, windowMs);
+}
+
+function ownInvoice(db, key, iid) {
+  if (!iid || !Object.hasOwn(db.invoices, iid)) {
+    const err = new Error('Invoice not found');
+    err.status = 404;
+    throw err;
   }
+  const inv = db.invoices[iid];
+  if (inv.space !== key) {
+    const err = new Error('Invoice not found');
+    err.status = 404;
+    throw err;
+  }
+  return inv;
 }
 
-const CSS = `:root{--bg:#eef3f1;--card:#fff;--ink:#10312b;--line:#c5d5cf;--go:#0b6e4f;color-scheme:light dark}
-@media(prefers-color-scheme:dark){:root{--bg:#0d1f1b;--card:#142c27;--ink:#e6f1ed;--line:#2d4a43;--go:#1f9d75}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-main{max-width:620px;margin:auto;padding:24px 16px}section,details{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:16px;margin:12px 0}
-h1{font-size:1.6rem;margin:0 0 8px}.sum{font:700 2.8rem/1.1 Georgia,serif;margin:8px 0}a{color:inherit;overflow-wrap:anywhere}
-input,textarea{width:100%;padding:8px;margin:2px 0 10px;font:inherit;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:4px}
-button,.btn{display:inline-block;background:var(--go);color:#fff;border:0;border-radius:4px;padding:10px 16px;font:inherit;text-decoration:none;cursor:pointer;margin:4px 4px 4px 0}
-summary{cursor:pointer;font-weight:600}p{white-space:pre-line}`;
-const page = (title, body) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)}</title><style>${CSS}</style><main>${body}</main>`;
-const input = (f, v) => `<label>${f.replace('_', ' ')}${['work', 'friendly', 'firm', 'final'].includes(f) ? `<textarea name="${f}" rows="3">${esc(v)}</textarea>` : `<input name="${f}" value="${esc(v)}"${f === 'due_date' ? ' type="date"' : ''}>`}</label>`;
-
-const home = () => page('PayNudge', `<h1>Get your invoices paid</h1><p>Tell Claude what you delivered. PayNudge does the waiting.</p><section><p>1. Claude writes the invoice and three reminders.\n2. Your client gets a live page with UPI payment.\n3. The reminder gets firmer as days pass, and you see opens and promised dates.</p></section><form method="post" action="/new"><button>Create my workspace</button></form>`);
-
-function dashboard(key, base) {
-  const rank = i => i.paid ? -1e6 : i.claimed ? 1e6 : late(i);
-  const list = mine(key).sort((x, y) => rank(y) - rank(x));
-  const total = f => inr(list.filter(f).reduce((s, i) => s + i.amount, 0)), due = total(i => !i.paid);
-  return page('PayNudge dashboard', `<h1>Waiting to be paid</h1><div class="sum">${due}</div><p>${total(i => !i.paid && late(i) > 0)} overdue, ${total(i => i.paid)} collected</p>
-<details${list.length ? '' : ' open'}><summary>Connect Claude</summary><p>In Claude, open Settings, then Connectors, and add a custom connector with this URL. Keep it private.</p><a>${esc(base)}/mcp/${key}</a><p>Then ask: “Invoice Acme ₹15,000 for a logo, due Friday, UPI me@bank.”</p><p>Bookmark this page. Its address is your login.</p></details>
-${list.map(i => {
-    const link = `${base}/i/${i.id}`, wa = `https://wa.me/${(i.phone || '').replace(/\D/g, '')}?text=${encodeURIComponent(`${i[stage(i)]}\n${link}`)}`;
-    return `<section><b>${esc(i.client)}</b>, ${inr(i.amount)}<br>${status(i)}. Opened ${i.views} times.<br><a href="${esc(link)}?preview">Preview client page</a><br>
-${i.paid ? '' : `<a class="btn" href="${esc(wa)}">Send on WhatsApp</a>`}
-<form method="post" action="/d/${key}/${i.id}/paid" style="display:inline"><button>${i.paid ? 'Mark unpaid' : 'Mark paid'}</button></form>
-${i.claimed ? `<form method="post" action="/d/${key}/${i.id}/reject" style="display:inline"><button>Not received</button></form>` : ''}
-<details><summary>History</summary><p>${esc((i.log || []).join('\n'))}</p></details>
-<details><summary>Edit</summary><form method="post" action="/d/${key}/${i.id}/edit">${FIELDS.map(f => input(f, i[f])).join('')}<button>Save changes</button></form></details></section>`;
-  }).join('') || '<p>No invoices yet. Ask Claude to create one, then refresh.</p>'}`);
+function safeReturnPath(req, key, fallback) {
+  const ref = req.headers.referer;
+  if (!ref) return fallback;
+  try {
+    const u = new URL(ref);
+    if (u.pathname === `/d/${key}` || u.pathname.startsWith(`/d/${key}/invoices/`)) {
+      return u.pathname;
+    }
+  } catch {}
+  return fallback;
 }
 
-function invoicePage(i) {
-  const upi = `upi://pay?pa=${encodeURIComponent(i.upi_id)}&am=${i.amount}&cu=INR&tn=${encodeURIComponent('Invoice ' + i.id)}`;
-  return page('Invoice for ' + i.client, `<h1>Invoice for ${esc(i.client)}</h1><div class="sum">${inr(i.amount)}</div><b>${status(i)}</b>
-<section><p>${esc(i.work)}</p></section>
-${i.paid ? '<section>Payment received. Thank you.</section>' : i.claimed ? '<section><p>Waiting for confirmation. You marked this invoice as paid; it has not been verified yet.</p></section>' : `<section><p>${esc(i[stage(i)])}</p><a class="btn" href="${esc(upi)}">Pay with UPI app</a><p>Or pay to UPI ID ${esc(i.upi_id)}</p></section>
-<section><form method="post" action="/i/${i.id}/promise">I will pay on <input type="date" name="date" min="${today()}" required><button>Share this date</button></form>
-<form method="post" action="/i/${i.id}/claim"><button>I have paid</button></form></section>`}`);
+function parseForm(raw) {
+  const params = new URLSearchParams(raw);
+  return Object.fromEntries(params.entries());
 }
-
-const readBody = req => new Promise((ok, no) => {
-  const chunks = []; let size = 0;
-  req.on('data', c => {
-    const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-    size += buf.length;
-    if (size > 1e5) { no(new Error('Request too large')); req.destroy(); return; }
-    chunks.push(buf);
-  });
-  req.on('end', () => ok(Buffer.concat(chunks).toString('utf8'))); req.on('error', no);
-});
 
 async function handle(req, res) {
-  const send = (code, body, type = 'text/html; charset=utf-8') => { res.writeHead(code, { 'content-type': type, 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' }); res.end(body); };
-  const go = url => { res.writeHead(303, { location: url }); res.end(); };
-  const base = (process.env.BASE_URL || `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host}`).replace(/\/+$/, '');
-  const [a, b, c, d] = req.url.split('?')[0].split('/').slice(1), post = req.method === 'POST';
+  const reqUrl = new URL(req.url || '/', 'http://localhost');
+  const parts = reqUrl.pathname.split('/').slice(1).filter(Boolean);
+  const [a, b, c, d] = parts;
+  const method = req.method || 'GET';
+  const isPost = method === 'POST';
+  const isGet = method === 'GET';
+  const isHead = method === 'HEAD';
+  const base = getBaseUrl(req);
+  const isHttps = isHttpsRequest(req, base);
+  const ip = getClientIp(req, TRUST_PROXY);
+  const cspNonce = nonce();
 
-  if (!a) return send(200, home());
-  if (a === 'new' && post) {
-    if (Object.keys(db.spaces).length >= 1000) return send(429, 'Signups are full', 'text/plain');
-    const key = id(18); db.spaces[key] = today(); await save(); return go('/d/' + key);
-  }
-  if (a === 'i' && Object.hasOwn(db.invoices, b)) {
-    const i = db.invoices[b];
-    if (!post) { if (!req.url.includes('?preview') && !/bot|preview|whatsapp/i.test(req.headers['user-agent'] || '')) { if (!i.views++) note(i, 'Client opened the invoice'); await save(); } return send(200, invoicePage(i)); }
-    const f = new URLSearchParams(await readBody(req));
-    if (i.paid) return go('/i/' + b);
-    if (c === 'claim' && !i.claimed) { i.claimed = true; note(i, 'Client says they paid'); }
-    if (c === 'promise' && /^\d{4}-\d\d-\d\d$/.test(f.get('date')) && realDate(f.get('date')) && f.get('date') >= today()) { i.promise = f.get('date'); note(i, 'Client promised ' + i.promise); }
-    await save(); return go('/i/' + b);
-  }
-  if ((a === 'd' || a === 'mcp') && Object.hasOwn(db.spaces, b)) {
-    if (a === 'mcp') {
-      if (!post) return send(405, '', 'text/plain');
-      let m; try { m = JSON.parse(await readBody(req)); } catch { return send(400, 'Bad JSON', 'text/plain'); }
-      if (m?.id === undefined) return send(202, '', 'text/plain');
-      const result = await rpc(b, m, base);
-      return send(200, JSON.stringify({ jsonrpc: '2.0', id: m.id, ...(result?.__error ? { error: result.__error } : result ? { result } : { error: { code: -32601, message: 'Method not found' } }) }), 'application/json');
-    }
-    if (!post) return send(200, dashboard(b, base));
+  const send = (code, body, type = 'text/html; charset=utf-8', extraHeaders = {}) => {
+    const headers = {
+      'content-type': type,
+      'cache-control': 'no-store',
+      ...securityHeaders(type.startsWith('text/html') ? cspNonce : '', isHttps),
+      ...extraHeaders
+    };
+    res.writeHead(code, headers);
+    res.end(isHead ? undefined : body);
+  };
+  const sendJson = (code, obj, extraHeaders = {}) =>
+    send(code, JSON.stringify(obj), 'application/json; charset=utf-8', extraHeaders);
+  const sendHtmlError = (code, title, message, backHref = '/', backLabel = 'Go home') =>
+    send(code, errorPage({ status: code, title, message, backHref, backLabel, cspNonce }));
+  const go = url => {
+    res.writeHead(303, {
+      location: url,
+      'cache-control': 'no-store',
+      ...securityHeaders('', isHttps)
+    });
+    res.end();
+  };
+
+  // Health check endpoint (Render health check)
+  if ((a === 'healthz' || a === 'health') && !b && (isGet || isHead)) {
     try {
-      const i = own(b, c), f = Object.fromEntries(new URLSearchParams(await readBody(req)));
-      if (d === 'paid') { i.paid = !i.paid; i.claimed = false; note(i, i.paid ? 'Marked paid' : 'Marked unpaid'); }
-      if (d === 'reject') { i.claimed = false; note(i, 'Payment not received'); }
-      if (d === 'edit') apply(i, f);
-      await save(); return go('/d/' + b);
-    } catch (e) { return send(400, page('Not saved', `<h1>Not saved</h1><p>${esc(e.message)}. Go back and try again.</p>`)); }
+      const ok = await store.ping();
+      const st = store.status;
+      return sendJson(ok ? 200 : 503, {
+        ok,
+        service: 'paynudge',
+        storage: st.mode,
+        uptime_s: Math.round(process.uptime()),
+        spaces: st.spaces,
+        invoices: st.invoices
+      });
+    } catch (err) {
+      log('error', 'healthcheck_failed', { error: err.message });
+      return sendJson(503, { ok: false, error: 'Storage unavailable' });
+    }
   }
-  send(404, page('Not found', '<h1>Page not found</h1>'));
+
+  // Landing page
+  if (!a && (isGet || isHead)) {
+    return send(200, landingPage({ cspNonce }));
+  }
+
+  // Create workspace
+  if (a === 'new' && !b && isPost) {
+    if (!isSameOriginPost(req, base)) {
+      return sendHtmlError(403, 'Forbidden', 'Cross-site request blocked.');
+    }
+    const rl = checkRate(ip, 'signup', 10, 15 * 60 * 1000);
+    if (!rl.allowed) {
+      return sendHtmlError(429, 'Too many requests', 'Please wait a few minutes before creating another workspace.');
+    }
+    if (Object.keys(store.db.spaces).length >= MAX_SPACES) {
+      return sendHtmlError(429, 'Workspace limit reached', 'New workspace creation is temporarily full.');
+    }
+    const key = await store.mutate(db => {
+      const k = safeId(18);
+      db.spaces[k] = {
+        createdAt: todayInTz(DEFAULT_TZ),
+        timezone: DEFAULT_TZ,
+        businessName: '',
+        defaultUpi: '',
+        seq: 0,
+        mcp: null
+      };
+      return k;
+    });
+    log('info', 'workspace_created', { ip });
+    return go(`/d/${key}`);
+  }
+
+  // Client-facing invoice portal (/i/:id)
+  if (a === 'i' && b && Object.hasOwn(store.db.invoices, b)) {
+    const inv = store.db.invoices[b];
+    const space = getSpaceMeta(store.db, inv.space);
+    const tz = space.timezone;
+
+    if (isGet || isHead) {
+      const rl = checkRate(ip, 'portal_view', 120, 60 * 1000);
+      if (!rl.allowed) {
+        return send(429, errorPage({ status: 429, title: 'Too many requests', message: 'Please wait a moment and reload this invoice.', cspNonce }), 'text/html; charset=utf-8', { 'retry-after': String(rl.retryAfter) });
+      }
+      const isPreview = reqUrl.searchParams.has('preview');
+      const isBot = BOT_UA_RE.test(req.headers['user-agent'] || '');
+      if (isGet && !isPreview && !isBot && !inv.draft) {
+        try {
+          await store.mutate(db => {
+            const target = db.invoices[b];
+            if (!target) return;
+            const first = !(target.views > 0);
+            target.views = (target.views || 0) + 1;
+            if (first) recordEvent(target, 'Client opened the invoice portal', 'client', 'view', tz);
+          });
+        } catch (err) {
+          log('error', 'view_increment_failed', { error: err.message });
+        }
+      }
+      const current = store.db.invoices[b] || inv;
+      return send(200, clientInvoicePage({
+        inv: current,
+        space,
+        cspNonce,
+        notice: reqUrl.searchParams.get('notice') || ''
+      }));
+    }
+
+    if (isPost && (c === 'claim' || c === 'promise') && !d) {
+      if (!isSameOriginPost(req, base)) {
+        return sendHtmlError(403, 'Forbidden', 'Cross-site request blocked.', `/i/${b}`, 'Back to invoice');
+      }
+      const rl = checkRate(ip, `portal_post:${b}`, 10, 10 * 60 * 1000);
+      if (!rl.allowed) {
+        return send(429, errorPage({ status: 429, title: 'Too many requests', message: 'Please wait a few minutes before submitting again.', backHref: `/i/${b}`, backLabel: 'Back to invoice', cspNonce }), 'text/html; charset=utf-8', { 'retry-after': String(rl.retryAfter) });
+      }
+      const form = parseForm(await readBody(req));
+      if (inv.draft) return go(`/i/${b}`);
+      if (inv.paid) return go(`/i/${b}`);
+
+      if (c === 'claim') {
+        if (inv.claimed) return go(`/i/${b}?notice=already_claimed`);
+        const rawUtr = String(form.utr || '').replace(/[^\w\-/. ]/g, '').trim().slice(0, 64);
+        await store.mutate(db => {
+          const t = db.invoices[b];
+          if (!t || t.paid || t.claimed || t.draft) return;
+          t.claimed = true;
+          t.claimed_at = nowIso();
+          if (rawUtr) t.utr = rawUtr;
+          recordEvent(
+            t,
+            rawUtr
+              ? `Client reported paid (UTR: ${rawUtr} — unverified)`
+              : 'Client reported paid (unverified)',
+            'client',
+            'claim',
+            tz
+          );
+        });
+        return go(`/i/${b}?notice=claimed`);
+      }
+
+      if (c === 'promise') {
+        if (inv.claimed) return go(`/i/${b}?notice=already_claimed`);
+        const dateStr = String(form.date || '').trim();
+        const today = todayInTz(tz);
+        const maxDate = addDays(today, 365);
+        if (!realDate(dateStr) || dateStr < today || dateStr > maxDate) {
+          return go(`/i/${b}?notice=invalid_date`);
+        }
+        if (inv.promise !== dateStr) {
+          await store.mutate(db => {
+            const t = db.invoices[b];
+            if (!t || t.paid || t.claimed || t.draft) return;
+            t.promise = dateStr;
+            recordEvent(t, `Client promised to pay on ${dateStr}`, 'client', 'promise', tz);
+          });
+        }
+        return go(`/i/${b}?notice=promised`);
+      }
+    }
+
+    return sendHtmlError(405, 'Method not allowed', 'This action is not supported on the invoice portal.', `/i/${b}`, 'Back to invoice');
+  }
+
+  // Authenticated workspace routes (/mcp/:key and /d/:key)
+  if ((a === 'mcp' || a === 'd') && b) {
+    const key = timingSafeMatch(b, store.db.spaces);
+    if (!key) {
+      if (a === 'mcp') return sendJson(404, { error: 'Workspace not found' });
+      return sendHtmlError(404, 'Workspace not found', 'Check the bookmarked workspace URL and try again.');
+    }
+
+    // Remote MCP endpoint (/mcp/:key)
+    if (a === 'mcp' && !c) {
+      const corsHeaders = getCorsHeaders(req, CORS_ORIGINS);
+      if (method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...corsHeaders,
+          allow: 'POST, OPTIONS',
+          'referrer-policy': 'no-referrer'
+        });
+        return res.end();
+      }
+      if (!isPost) {
+        return send(405, 'Method Not Allowed', 'text/plain; charset=utf-8', {
+          ...corsHeaders,
+          allow: 'POST, OPTIONS'
+        });
+      }
+      const rl = checkRate(ip, `mcp:${key.slice(0, 6)}`, 120, 60 * 1000);
+      if (!rl.allowed) {
+        return sendJson(429, { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Rate limit exceeded' } }, { ...corsHeaders, 'retry-after': String(rl.retryAfter) });
+      }
+      const raw = await readBody(req);
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return sendJson(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: invalid JSON' } }, corsHeaders);
+      }
+      const out = await handleRpc(store, key, msg, base);
+      if (out.status === 202) {
+        res.writeHead(202, { ...corsHeaders, 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' });
+        return res.end();
+      }
+      return sendJson(out.status, out.body, corsHeaders);
+    }
+
+    // Dashboard routes (/d/:key*)
+    if (a === 'd') {
+      const space = getSpaceMeta(store.db, key);
+      const tz = space.timezone;
+
+      if (isGet || isHead) {
+        // Export workspace JSON (without leaking secret key)
+        if (c === 'export' && !d) {
+          const invoices = Object.values(store.db.invoices)
+            .filter(i => i.space === key)
+            .map(({ space: _s, ...rest }) => rest);
+          const payload = {
+            exported_at: nowIso(),
+            workspace: {
+              businessName: space.businessName,
+              defaultUpi: space.defaultUpi,
+              timezone: space.timezone
+            },
+            invoices
+          };
+          return send(200, JSON.stringify(payload, null, 2), 'application/json; charset=utf-8', {
+            'content-disposition': `attachment; filename="paynudge-export-${todayInTz(tz)}.json"`
+          });
+        }
+
+        // Invoice detail page (/d/:key/invoices/:id)
+        if (c === 'invoices' && d) {
+          try {
+            const inv = ownInvoice(store.db, key, d);
+            return send(200, invoiceDetailPage({
+              db: store.db,
+              key,
+              inv,
+              base,
+              cspNonce,
+              notice: reqUrl.searchParams.get('notice') || '',
+              error: reqUrl.searchParams.get('error') || ''
+            }));
+          } catch {
+            return sendHtmlError(404, 'Invoice not found', 'This invoice may have been deleted or belongs to another workspace.', `/d/${key}`, 'Back to dashboard');
+          }
+        }
+
+        // Main dashboard (/d/:key)
+        if (!c) {
+          return send(200, dashboardPage({
+            db: store.db,
+            key,
+            base,
+            cspNonce,
+            notice: reqUrl.searchParams.get('notice') || '',
+            error: reqUrl.searchParams.get('error') || ''
+          }));
+        }
+
+        return sendHtmlError(404, 'Page not found', 'That dashboard route does not exist.', `/d/${key}`, 'Back to dashboard');
+      }
+
+      if (isPost) {
+        if (!isSameOriginPost(req, base)) {
+          return sendHtmlError(403, 'Forbidden', 'Cross-site request blocked.', `/d/${key}`, 'Back to dashboard');
+        }
+        const rl = checkRate(ip, 'dashboard_post', 60, 60 * 1000);
+        if (!rl.allowed) {
+          return go(`/d/${key}?notice=rate_limited`);
+        }
+
+        const form = parseForm(await readBody(req));
+
+        try {
+          // Manual invoice creation (/d/:key/create)
+          if (c === 'create' && !d) {
+            const created = await store.mutate(db => {
+              const count = Object.values(db.invoices).filter(i => i.space === key).length;
+              if (count >= MAX_INVOICES_PER_SPACE) {
+                const e = new Error(`Invoice limit reached (${MAX_INVOICES_PER_SPACE})`);
+                e.status = 400;
+                throw e;
+              }
+              const sp = ensureSpaceObj(db, key);
+              const inv = {
+                id: safeId(9),
+                space: key,
+                number: nextInvoiceNumber(db, key),
+                views: 0,
+                draft: form.draft === '1',
+                created_at: nowIso(),
+                source: 'manual'
+              };
+              applyFields(inv, {
+                ...form,
+                draft: form.draft === '1',
+                business_name: form.business_name !== undefined ? form.business_name : sp.businessName
+              }, { requireAll: true });
+              inv.fingerprint = fingerprintInvoice(inv);
+              recordEvent(inv, inv.draft ? 'Draft invoice created manually' : 'Invoice created manually', 'owner', 'create', tz);
+              db.invoices[inv.id] = inv;
+              return inv;
+            });
+            return go(`/d/${key}/invoices/${created.id}?notice=created`);
+          }
+
+          // Load fictional sample data (/d/:key/sample)
+          if (c === 'sample' && !d) {
+            await store.mutate(db => {
+              const sp = ensureSpaceObj(db, key);
+              const existingCount = Object.values(db.invoices).filter(i => i.space === key).length;
+              const samples = buildSampleInvoices(sp.timezone);
+              if (existingCount + samples.length > MAX_INVOICES_PER_SPACE) {
+                const e = new Error('Not enough room in workspace for sample invoices.');
+                e.status = 400;
+                throw e;
+              }
+              for (const s of samples) {
+                const inv = {
+                  ...s,
+                  id: safeId(9),
+                  space: key,
+                  number: nextInvoiceNumber(db, key),
+                  created_at: nowIso(),
+                  events: (s.log || []).map(line => {
+                    const m = /^(\d{4}-\d\d-\d\d):\s*(.*)$/.exec(line);
+                    return {
+                      at: m ? m[1] + 'T10:00:00Z' : nowIso(),
+                      date: m ? m[1] : todayInTz(sp.timezone),
+                      actor: /Client/.test(line) ? 'client' : /confirmed/.test(line) ? 'owner' : 'system',
+                      type: 'sample',
+                      text: m ? m[2] : line
+                    };
+                  })
+                };
+                inv.fingerprint = fingerprintInvoice(inv);
+                db.invoices[inv.id] = inv;
+              }
+            });
+            return go(`/d/${key}?notice=samples_loaded`);
+          }
+
+          // Workspace settings (/d/:key/settings)
+          if (c === 'settings' && !d) {
+            const upi = String(form.default_upi || '').trim().slice(0, 120);
+            if (upi && !/^[\w.-]+@[a-zA-Z0-9.-]+$/.test(upi)) {
+              return go(`/d/${key}?error=${encodeURIComponent('Default UPI ID must look like name@bank')}#settings`);
+            }
+            const nextTz = validTimezone(form.timezone) ? form.timezone : tz;
+            const businessName = String(form.business_name || '').trim().slice(0, 120);
+            await store.mutate(db => {
+              const sp = ensureSpaceObj(db, key);
+              sp.businessName = businessName;
+              sp.defaultUpi = upi;
+              sp.timezone = nextTz;
+            });
+            return go(`/d/${key}?notice=settings_saved#settings`);
+          }
+
+          // Invoice actions (/d/:key/:id/:action)
+          const returnTo = safeReturnPath(req, key, `/d/${key}/invoices/${c}`);
+
+          if (d === 'paid') {
+            let notice = 'paid';
+            await store.mutate(db => {
+              const inv = ownInvoice(db, key, c);
+              if (inv.paid) {
+                inv.paid = false;
+                inv.paid_at = '';
+                recordEvent(inv, 'Marked unpaid (reopened)', 'owner', 'unpaid', tz);
+                notice = 'unpaid';
+              } else {
+                const wasClaimed = Boolean(inv.claimed);
+                inv.paid = true;
+                inv.paid_at = nowIso();
+                inv.claimed = false;
+                inv.draft = false;
+                recordEvent(
+                  inv,
+                  wasClaimed
+                    ? 'Payment manually confirmed by workspace owner'
+                    : 'Marked paid manually by workspace owner',
+                  'owner',
+                  'paid',
+                  tz
+                );
+                notice = 'paid';
+              }
+            });
+            return go(`${returnTo}?notice=${notice}`);
+          }
+
+          if (d === 'reject') {
+            await store.mutate(db => {
+              const inv = ownInvoice(db, key, c);
+              const utr = inv.utr;
+              inv.claimed = false;
+              inv.utr = '';
+              recordEvent(
+                inv,
+                utr ? `Client payment claim rejected (UTR ${utr} not received)` : 'Client payment claim marked not received',
+                'owner',
+                'reject',
+                tz
+              );
+            });
+            return go(`${returnTo}?notice=rejected`);
+          }
+
+          if (d === 'publish') {
+            await store.mutate(db => {
+              const inv = ownInvoice(db, key, c);
+              inv.draft = false;
+              recordEvent(inv, 'Invoice published (client payment portal enabled)', 'owner', 'publish', tz);
+            });
+            return go(`/d/${key}/invoices/${c}?notice=published`);
+          }
+
+          if (d === 'edit') {
+            await store.mutate(db => {
+              const inv = ownInvoice(db, key, c);
+              const editInput = { ...form };
+              // Only toggle draft when checkbox is rendered on full edit forms
+              if ('client' in form || 'due_date' in form || 'work' in form) {
+                editInput.draft = form.draft === '1';
+              }
+              const { changed } = applyFields(inv, editInput, { requireAll: true });
+              inv.fingerprint = fingerprintInvoice(inv);
+              if (changed.length) {
+                recordEvent(inv, `Edited by owner: ${changed.join(', ')}`, 'owner', 'edit', tz);
+              }
+            });
+            return go(`${returnTo}?notice=saved`);
+          }
+
+          if (d === 'delete') {
+            await store.mutate(db => {
+              const inv = ownInvoice(db, key, c);
+              delete db.invoices[inv.id];
+            });
+            log('info', 'invoice_deleted', { ip });
+            return go(`/d/${key}?notice=deleted`);
+          }
+
+          return sendHtmlError(404, 'Action not found', 'Unknown dashboard action.', `/d/${key}`, 'Back to dashboard');
+        } catch (err) {
+          const code = err.status || 400;
+          if (code === 404) {
+            return sendHtmlError(404, 'Invoice not found', err.message, `/d/${key}`, 'Back to dashboard');
+          }
+          if (d === 'edit' && c && Object.hasOwn(store.db.invoices, c) && store.db.invoices[c].space === key) {
+            return send(code, invoiceDetailPage({
+              db: store.db,
+              key,
+              inv: store.db.invoices[c],
+              base,
+              cspNonce,
+              error: err.message
+            }));
+          }
+          return send(code, dashboardPage({
+            db: store.db,
+            key,
+            base,
+            cspNonce,
+            error: err.message
+          }));
+        }
+      }
+    }
+  }
+
+  return sendHtmlError(404, 'Page not found', 'The page you requested does not exist.');
 }
 
-load().then(() => http.createServer((q, s) => handle(q, s).catch(e => { console.error(e); if (!s.headersSent) s.writeHead(500); s.end('Something went wrong'); }))
-  .listen(PORT, () => console.log('PayNudge on ' + PORT)));
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(err => {
+    log('error', 'unhandled_request_error', { path: req.url, method: req.method, error: err.message });
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    if (err instanceof PayloadTooLargeError || err.status === 413) {
+      res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+      res.end('Request body too large');
+      return;
+    }
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Internal server error');
+  });
+});
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('info', 'shutdown_started', { signal });
+  server.close(async () => {
+    await store.flush();
+    log('info', 'shutdown_complete', { signal });
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+store.load()
+  .then(() => {
+    server.listen(PORT, () => {
+      log('info', 'server_listening', { port: PORT, storage: store.mode });
+      console.log(`PayNudge listening on ${PORT} (${store.mode})`);
+    });
+  })
+  .catch(err => {
+    log('error', 'startup_failed', { error: err.message });
+    process.exit(1);
+  });
